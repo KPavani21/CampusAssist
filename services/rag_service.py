@@ -79,12 +79,10 @@ def process_documents(documents):
 
 def process_document(extracted_text):
 
-    documents = [
-        {
-            "name": "Uploaded Document",
-            "text": extracted_text
-        }
-    ]
+    documents = [{
+        "name": "Uploaded Document",
+        "text": extracted_text
+    }]
 
     return process_documents(documents)
 
@@ -101,7 +99,7 @@ def tokenize(text):
 
 
 # --------------------------------------------------
-# 4. REMOVE UNIMPORTANT WORDS
+# 4. STOP WORDS
 # --------------------------------------------------
 
 STOP_WORDS = {
@@ -115,7 +113,8 @@ STOP_WORDS = {
     "document", "documents", "uploaded",
     "information", "available", "explain",
     "find", "give", "show", "can", "you",
-    "both", "this", "that", "it", "its"
+    "both", "this", "that", "it", "its",
+    "their", "they", "them", "there"
 }
 
 
@@ -125,22 +124,23 @@ STOP_WORDS = {
 
 def is_comparison_question(question):
 
-    question = question.lower()
+    question_lower = question.lower()
 
-    comparison_words = [
-        "compare",
-        "comparison",
-        "both",
-        "difference",
-        "differences",
-        "versus",
-        " vs ",
-        "similarities"
+    comparison_patterns = [
+        r"\bcompare\b",
+        r"\bcomparison\b",
+        r"\bdifferences?\b",
+        r"\bversus\b",
+        r"\bvs\.?\b",
+        r"\bsimilarities\b",
+        r"\bcommon\b",
+        r"\bin both\b",
+        r"\bbetween\b"
     ]
 
     return any(
-        word in question
-        for word in comparison_words
+        re.search(pattern, question_lower)
+        for pattern in comparison_patterns
     )
 
 
@@ -154,84 +154,63 @@ def expand_question(question):
 
     expanded_terms = []
 
-    # Page count related questions
     if any(word in question_lower for word in [
-        "how many pages",
-        "page count",
-        "number of pages",
-        "pages should",
-        "length of report"
+        "page count", "how many pages",
+        "number of pages", "minimum pages",
+        "maximum pages", "length of report"
     ]):
 
         expanded_terms.extend([
             "minimum pages",
             "maximum pages",
-            "50 pages",
-            "100 pages",
-            "project thesis length"
+            "total number of pages",
+            "document length"
         ])
 
-    # Date related questions
     if any(word in question_lower for word in [
-        "date",
-        "when",
-        "conducted",
-        "held",
-        "scheduled"
+        "date", "when", "conducted",
+        "held", "scheduled"
     ]):
 
         expanded_terms.extend([
-            "event dates",
+            "event date",
             "day month year",
-            "March 2025",
-            "schedule"
+            "schedule",
+            "date and time"
         ])
 
-    # Time related questions
     if any(word in question_lower for word in [
-        "time",
-        "start",
-        "timing",
+        "time", "start", "timing",
         "when does"
     ]):
 
         expanded_terms.extend([
-            "time",
-            "A.M.",
-            "P.M.",
-            "onwards",
-            "performance timing"
+            "start time",
+            "end time",
+            "AM PM",
+            "timing"
         ])
 
-    # Location related questions
     if any(word in question_lower for word in [
-        "where",
-        "location",
-        "venue",
+        "where", "location", "venue",
         "organized"
     ]):
 
         expanded_terms.extend([
             "venue",
-            "New Seminar Hall",
             "address",
-            "location"
+            "location",
+            "place of event"
         ])
 
-    # Guest or performer related questions
     if any(word in question_lower for word in [
-        "who",
-        "guest",
-        "performer",
-        "performed",
-        "chief guest",
-        "guest of honor"
+        "who", "guest", "performer",
+        "performed", "chief guest"
     ]):
 
         expanded_terms.extend([
-            "name",
+            "person name",
             "guest",
-            "DJ",
             "performer",
             "chief guest"
         ])
@@ -257,8 +236,21 @@ def get_document_name(chunk):
 
 
 # --------------------------------------------------
-# 8. NORMAL QUESTION RETRIEVAL
+# 8. HYBRID RETRIEVAL SCORING
 # --------------------------------------------------
+
+def calculate_keyword_score(question, chunk):
+
+    question_words = tokenize(question) - STOP_WORDS
+    chunk_words = tokenize(chunk)
+
+    if not question_words:
+        return 0.0
+
+    matching_words = question_words.intersection(chunk_words)
+
+    return len(matching_words) / len(question_words)
+
 
 def retrieve_normal_chunks(question, index, chunks):
 
@@ -268,7 +260,7 @@ def retrieve_normal_chunks(question, index, chunks):
         [expanded_question]
     )[0]
 
-    candidate_count = min(12, len(chunks))
+    candidate_count = min(20, len(chunks))
 
     candidates = search_similar_chunks(
         index,
@@ -277,26 +269,42 @@ def retrieve_normal_chunks(question, index, chunks):
         top_k=candidate_count
     )
 
-    question_words = tokenize(expanded_question)
-    question_words -= STOP_WORDS
+    if not candidates:
+        return []
+
+    candidate_embeddings = model.encode(
+        candidates,
+        normalize_embeddings=True
+    )
+    normalized_query = model.encode(
+        [expanded_question],
+        normalize_embeddings=True
+    )[0]
+
+    semantic_scores = np.dot(
+        candidate_embeddings,
+        normalized_query
+    )
 
     scored_chunks = []
 
-    for chunk in candidates:
+    for chunk, semantic_score in zip(
+        candidates,
+        semantic_scores
+    ):
 
-        chunk_words = tokenize(chunk)
-
-        matching_words = question_words.intersection(
-            chunk_words
+        keyword_score = calculate_keyword_score(
+            question,
+            chunk
         )
 
-        keyword_score = len(matching_words)
-
-        # Give extra importance to exact keyword matches
-        score = keyword_score
+        combined_score = (
+            0.75 * float(semantic_score)
+            + 0.25 * keyword_score
+        )
 
         scored_chunks.append(
-            (score, chunk)
+            (combined_score, chunk)
         )
 
     scored_chunks.sort(
@@ -305,13 +313,20 @@ def retrieve_normal_chunks(question, index, chunks):
     )
 
     selected_chunks = []
+    seen_chunks = set()
 
     for score, chunk in scored_chunks:
 
-        if chunk not in selected_chunks:
-            selected_chunks.append(chunk)
+        if chunk in seen_chunks:
+            continue
 
-        if len(selected_chunks) >= 4:
+        if score <= 0:
+            continue
+
+        selected_chunks.append(chunk)
+        seen_chunks.add(chunk)
+
+        if len(selected_chunks) >= 5:
             break
 
     return selected_chunks
@@ -346,14 +361,9 @@ def retrieve_comparison_chunks(question, chunks):
 
     selected_chunks = []
 
-    # For small collections, inspect every chunk.
-    # This helps identify when a document does not
-    # contain information about the requested topic.
-    if len(chunks) <= 40:
-        return chunks.copy()
+    # Retrieve relevant evidence separately
+    # from every uploaded document.
 
-    # For larger collections, retrieve relevant chunks
-    # separately from every document.
     for filename, document_chunks in documents.items():
 
         document_embeddings = model.encode(
@@ -361,20 +371,47 @@ def retrieve_comparison_chunks(question, chunks):
             normalize_embeddings=True
         )
 
-        similarities = np.dot(
+        semantic_scores = np.dot(
             document_embeddings,
             query_embedding
         )
 
-        top_indices = np.argsort(
-            similarities
-        )[::-1][:4]
+        scored_chunks = []
 
-        for idx in top_indices:
+        for chunk, semantic_score in zip(
+            document_chunks,
+            semantic_scores
+        ):
 
-            selected_chunks.append(
-                document_chunks[int(idx)]
+            keyword_score = calculate_keyword_score(
+                question,
+                chunk
             )
+
+            combined_score = (
+                0.75 * float(semantic_score)
+                + 0.25 * keyword_score
+            )
+
+            scored_chunks.append(
+                (combined_score, chunk)
+            )
+
+        scored_chunks.sort(
+            key=lambda item: item[0],
+            reverse=True
+        )
+
+        selected_count = 0
+
+        for score, chunk in scored_chunks:
+
+            
+            selected_chunks.append(chunk)
+            selected_count += 1
+
+            if selected_count >= 4:
+                break
 
     return selected_chunks
 
@@ -393,7 +430,6 @@ def retrieve_relevant_chunks(question, index, chunks):
     if not question:
         return []
 
-    # Comparison questions
     if is_comparison_question(question):
 
         return retrieve_comparison_chunks(
@@ -401,9 +437,8 @@ def retrieve_relevant_chunks(question, index, chunks):
             chunks
         )
 
-    # Normal questions
     return retrieve_normal_chunks(
         question,
         index,
         chunks
-    )
+    )                                                                           

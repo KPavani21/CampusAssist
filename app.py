@@ -3,7 +3,6 @@ import streamlit as st
 import os
 import io
 import hashlib
-import time
 import re
 
 from pypdf import PdfReader
@@ -58,7 +57,7 @@ if "messages" not in st.session_state:
 st.header("📄 Upload College Documents")
 
 uploaded_files = st.file_uploader(
-    "Choose one or more college PDF files",
+    "Choose one or more PDF files",
     type=["pdf"],
     accept_multiple_files=True
 )
@@ -70,6 +69,7 @@ if uploaded_files:
 
     for file in uploaded_files:
         st.write(f"📄 {file.name}")
+
 
     # 5. Generate document hash
     file_hash = hashlib.sha256()
@@ -101,7 +101,8 @@ if uploaded_files:
                     extracted_pages = []
 
                     for page_number, page in enumerate(
-                        pdf_reader.pages, start=1
+                        pdf_reader.pages,
+                        start=1
                     ):
 
                         try:
@@ -135,15 +136,18 @@ if uploaded_files:
                             f"No readable text found in {uploaded_file.name}"
                         )
 
+
                 if not documents:
                     st.error("No readable text found in uploaded PDFs.")
                     st.stop()
+
 
                 index, chunks = process_documents(documents)
 
                 if index is None or not chunks:
                     st.error("Could not process the uploaded documents.")
                     st.stop()
+
 
                 st.session_state.rag_index = index
                 st.session_state.chunks = chunks
@@ -152,6 +156,7 @@ if uploaded_files:
                 st.session_state.messages = []
 
                 st.success("All documents processed successfully! 🎉")
+
 
             except Exception as e:
 
@@ -163,7 +168,7 @@ if uploaded_files:
         st.info("Your documents are already processed.")
 
 
-    # 7. Document Information
+    # 7. Uploaded Document Information
     st.divider()
     st.subheader("📖 Uploaded Document Information")
 
@@ -185,6 +190,7 @@ if uploaded_files:
     st.divider()
     st.subheader("💬 Chat with CampusAssist")
 
+
     # Display previous messages
     for message in st.session_state.messages:
 
@@ -194,7 +200,7 @@ if uploaded_files:
 
             if message.get("sources"):
 
-                st.caption("📚 Source references:")
+                st.caption("📚 Supporting source references:")
 
                 for source in message["sources"]:
 
@@ -205,7 +211,7 @@ if uploaded_files:
 
 
     question = st.chat_input(
-        "Ask something about your college documents..."
+        "Ask something about your uploaded documents..."
     )
 
 
@@ -234,77 +240,63 @@ if uploaded_files:
                         st.session_state.rag_index,
                         st.session_state.chunks
                     )
-                    
-
-                    # 10. Generate answer and supporting chunk IDs
-                    result = None
-
-                    for attempt in range(3):
-
-                        try:
-
-                            result = generate_answer_with_sources(
-                                question,
-                                results
-                            )
-
-                            break
-
-                        except Exception as e:
-
-                            error_message = str(e)
-
-                            temporary_error = (
-                                "503" in error_message
-                                or "UNAVAILABLE" in error_message
-                            )
-
-                            if temporary_error and attempt < 2:
-
-                                time.sleep(2 ** attempt)
-
-                            else:
-
-                                raise
 
 
-                    if not result:
-
-                        result = {
-                            "answer": (
-                                "Sorry, I couldn't generate an answer. "
-                                "Please try again."
-                            ),
-                            "source_ids": []
-                        }
+                    # 10. Generate answer and source IDs
+                    result = generate_answer_with_sources(
+                        question,
+                        results
+                    )
 
 
-                    answer = result["answer"]
-                    source_ids = result["source_ids"]
+                    answer = result.get(
+                        "answer",
+                        "Sorry, I couldn't generate an answer. Please try again."
+                    )
+
+                    source_ids = result.get("source_ids", [])
 
 
-                    # 11. Extract only selected source references
+                    # 11. Extract supporting source references
                     sources = []
+
+                    if not isinstance(source_ids, list):
+                        source_ids = []
+
 
                     for source_id in source_ids:
 
                         try:
 
-                            chunk_index = int(
-                                source_id[1:]
-                            ) - 1
+                            # Convert C1, C2, C3 into zero-based indexes
+                            if not isinstance(source_id, str):
+                                continue
+
+                            if not re.fullmatch(r"C\d+", source_id):
+                                continue
+
+                            chunk_index = int(source_id[1:]) - 1
+
+                            # Check index validity
+                            if not (0 <= chunk_index < len(results)):
+                                continue
 
                             chunk = results[chunk_index]
 
+
+                            # Extract document name
                             source_match = re.search(
                                 r"\[SOURCE DOCUMENT:\s*(.*?)\]",
                                 chunk
                             )
 
+
+                            # Extract page number
                             page_match = re.search(
                                 r"\[PAGE NUMBER:\s*(.*?)\]",
                                 chunk
                             )
+
 
                             if source_match:
 
@@ -316,15 +308,25 @@ if uploaded_files:
                                     else "Unknown"
                                 )
 
+
                                 source_info = {
                                     "filename": filename,
                                     "page": page_number
                                 }
 
+
+                                # Avoid duplicate references
                                 if source_info not in sources:
                                     sources.append(source_info)
 
-                        except (ValueError, IndexError):
+
+                        except (ValueError, IndexError, TypeError) as error:
+
+                            print(
+                                f"Citation extraction error for "
+                                f"{source_id}: {error}"
+                            )
+
                             continue
 
 
@@ -333,7 +335,7 @@ if uploaded_files:
                     st.markdown(answer)
 
 
-                    # 13. Display supporting source references
+                    # 13. Display supporting references
                     if sources:
 
                         st.divider()
@@ -347,6 +349,13 @@ if uploaded_files:
                             )
 
 
+                    elif source_ids and not sources:
+
+                        st.caption(
+                            "Supporting source references could not be displayed."
+                        )
+
+
                     # 14. Save assistant response
                     st.session_state.messages.append({
                         "role": "assistant",
@@ -357,10 +366,15 @@ if uploaded_files:
 
                 except Exception as e:
 
-                    st.error(f"Error generating answer: {e}")
+                    print("CampusAssist application error:", e)
+
+                    st.error(
+                        f"Error generating answer: {e}"
+                    )
+
 
 else:
 
     st.info(
-        "Please upload one or more college PDFs to start chatting."
+        "Please upload one or more PDFs to start chatting."
     )

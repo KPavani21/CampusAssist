@@ -2,6 +2,7 @@
 import os
 import json
 import re
+import time
 
 from dotenv import load_dotenv
 from google import genai
@@ -11,6 +12,53 @@ load_dotenv()
 api_key = os.getenv("GEMINI_API_KEY")
 
 client = genai.Client(api_key=api_key)
+
+
+def generate_with_retry(prompt, max_retries=3):
+
+    for attempt in range(max_retries + 1):
+
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt
+            )
+
+            return response
+
+        except Exception as error:
+
+            error_message = str(error).upper()
+
+            retryable_errors = [
+                "503",
+                "UNAVAILABLE",
+                "429",
+                "RESOURCE_EXHAUSTED",
+                "500",
+                "INTERNAL",
+                "502",
+                "504",
+                "DEADLINE_EXCEEDED"
+            ]
+
+            is_retryable = any(
+                error_code in error_message
+                for error_code in retryable_errors
+            )
+
+            if not is_retryable or attempt == max_retries:
+                raise
+
+            wait_time = 2 ** (attempt + 1)
+
+            print(
+                f"Gemini temporary error. "
+                f"Retrying in {wait_time} seconds... "
+                f"Attempt {attempt + 1}/{max_retries}"
+            )
+
+            time.sleep(wait_time)
 
 
 def generate_answer_with_sources(question, relevant_chunks):
@@ -155,10 +203,8 @@ STUDENT QUESTION:
 
     try:
 
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt
-        )
+        # Generate answer with automatic retries
+        response = generate_with_retry(prompt)
 
         response_text = (
             response.text.strip()
@@ -205,7 +251,9 @@ STUDENT QUESTION:
             if isinstance(source_id, str)
             and source_id in valid_ids
         ]
-
+        print("DEBUG - Gemini returned IDs:", returned_ids)
+        print("DEBUG - Valid IDs:", valid_ids)
+        print("DEBUG - Final source IDs:", source_ids)
         # Remove accidental chunk ID references from answer
         answer = re.sub(
             r"\(?\bC\d+\)?",
